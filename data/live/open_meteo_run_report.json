@@ -1,10 +1,10 @@
 {
   "schema_version": "1.0",
-  "started_at_utc": "2026-12-02T15:15:13+00:00",
-  "completed_at_utc": "2026-12-02T15:15:17+00:00",
+  "started_at_utc": "2026-12-03T19:51:57+00:00",
+  "completed_at_utc": "2026-12-03T19:52:01+00:00",
   "requested_city_count": 6,
   "success_count": 6,
   "failure_count": 0,
-  "history_row_count": 666,
+  "history_row_count": 672,
   "errors": []
 }
