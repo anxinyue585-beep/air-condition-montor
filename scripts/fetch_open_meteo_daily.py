@@ -15,15 +15,17 @@ import argparse
 import csv
 import hashlib
 import json
+import math
+import os
 import sys
 import time
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +38,11 @@ DEFAULT_REPORT = ROOT / "data" / "live" / "open_meteo_run_report.json"
 WEATHER_ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 AIR_QUALITY_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality"
 LOCAL_TIMEZONE = "Asia/Shanghai"
+# Only the current Beijing calendar date is needed for the archive. Windows
+# Python installations do not necessarily include an IANA timezone database.
+BEIJING_TIME = timezone(timedelta(hours=8))
 SCHEMA_VERSION = "1.0"
+BATCH_SIZE = 10
 
 WEATHER_VARIABLES = [
     "temperature_2m",
@@ -99,6 +105,24 @@ class IngestionError(RuntimeError):
     """Raised when provider data cannot be safely normalized."""
 
 
+@contextmanager
+def live_lock(path: Path):
+    """Serialize Windows scheduled sync with local manual collection."""
+    if os.name != "nt":
+        yield
+        return
+    import msvcrt
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def build_urls(city: dict[str, Any]) -> tuple[str, str]:
     common = {
         "latitude": city["latitude"],
@@ -120,23 +144,69 @@ def build_urls(city: dict[str, Any]) -> tuple[str, str]:
     )
 
 
-def fetch_json(url: str, timeout: float, max_retries: int) -> dict[str, Any]:
+def fetch_json(url: str, timeout: float, max_retries: int) -> dict | list[dict]:
     last_error: Exception | None = None
     request = Request(url, headers={"User-Agent": "air-quality-course-project/1.0"})
     for attempt in range(max_retries + 1):
         try:
             with urlopen(request, timeout=timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise IngestionError("provider response is not a JSON object")
-            if payload.get("error"):
-                raise IngestionError(str(payload.get("reason", "provider returned an error")))
+            items = payload if isinstance(payload, list) else [payload]
+            if not items or not all(isinstance(item, dict) for item in items):
+                raise IngestionError("invalid provider response")
+            for item in items:
+                if item.get("error"):
+                    raise IngestionError(str(item.get("reason", "provider returned an error")))
             return payload
         except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, IngestionError) as exc:
             last_error = exc
             if attempt < max_retries:
                 time.sleep(2**attempt)
     raise IngestionError(f"request failed after {max_retries + 1} attempts: {last_error}")
+
+
+def fetch_batch(cities: list[dict], timeout: float, max_retries: int) -> list[tuple[dict, dict]]:
+    locations = {key: ",".join(str(city[key]) for city in cities) for key in ("latitude", "longitude")}
+
+    def fetch_locations(url: str) -> list[dict]:
+        result = fetch_json(url, timeout, max_retries)
+        items = result if isinstance(result, list) else [result]
+        if len(items) != len(cities):
+            raise IngestionError("unexpected number of locations")
+        for index, (item, city) in enumerate(zip(items, cities)):
+            # The provider omits location_id for index 0. Grid centres can differ
+            # slightly from the input coordinates, particularly for CAMS.
+            if item.get("location_id", 0) != index or any(
+                abs(numeric(item, key, required=True) - city[key]) > 1
+                for key in ("latitude", "longitude")
+            ):
+                raise IngestionError(f"location mismatch for {city['code']}")
+        return items
+
+    weather_url, air_url = build_urls(locations)
+    return list(zip(fetch_locations(weather_url), fetch_locations(air_url)))
+
+
+def city_responses(cities: list[dict], args: argparse.Namespace):
+    if args.fixture_dir:
+        for city in cities:
+            try:
+                pair = tuple(json.loads((args.fixture_dir / f"{city['code']}_{kind}.json").read_text(encoding="utf-8"))
+                             for kind in ("weather", "air_quality"))
+            except (ValueError, OSError) as exc:
+                pair = exc
+            yield city, pair
+        return
+
+    for start in range(0, len(cities), BATCH_SIZE):
+        batch = cities[start:start + BATCH_SIZE]
+        try:
+            pairs = fetch_batch(batch, args.timeout, args.max_retries)
+        except (OSError, IngestionError) as exc:
+            for city in batch:
+                yield city, exc
+        else:
+            yield from zip(batch, pairs)
 
 
 def load_cities(path: Path, selected_codes: set[str] | None = None) -> list[dict[str, Any]]:
@@ -146,21 +216,25 @@ def load_cities(path: Path, selected_codes: set[str] | None = None) -> list[dict
 
     required = {"code", "city", "province", "latitude", "longitude"}
     seen: set[str] = set()
-    result: list[dict[str, Any]] = []
     for city in cities:
         if not isinstance(city, dict) or not required.issubset(city):
             raise IngestionError(f"invalid city configuration: {city!r}")
         code = str(city["code"])
-        if code in seen:
-            raise IngestionError(f"duplicate city code: {code}")
+        if not code.isascii() or not code.isalnum() or code in seen:
+            raise IngestionError(f"invalid or duplicate city code: {code}")
+        if not (-90 <= city["latitude"] <= 90 and -180 <= city["longitude"] <= 180):
+            raise IngestionError(f"invalid coordinates: {code}")
         seen.add(code)
-        if selected_codes is None or code in selected_codes:
-            result.append(city)
+    return select_cities(cities, selected_codes)
 
-    if selected_codes:
-        missing = selected_codes - {str(city["code"]) for city in result}
-        if missing:
-            raise IngestionError(f"unknown city codes: {', '.join(sorted(missing))}")
+
+def select_cities(cities: list[dict[str, Any]], selected_codes: set[str] | None) -> list[dict[str, Any]]:
+    if selected_codes is None:
+        return cities
+    missing = selected_codes - {str(city["code"]) for city in cities}
+    if missing:
+        raise IngestionError(f"unknown city codes: {', '.join(sorted(missing))}")
+    result = [city for city in cities if str(city["code"]) in selected_codes]
     if not result:
         raise IngestionError("no cities selected")
     return result
@@ -179,7 +253,7 @@ def archive_raw(path: Path, payload: dict[str, Any]) -> None:
 
 def require_current(payload: dict[str, Any], label: str) -> dict[str, Any]:
     current = payload.get("current")
-    if not isinstance(current, dict) or not current.get("time"):
+    if not isinstance(current, dict) or not isinstance(current.get("time"), str) or not current["time"].strip():
         raise IngestionError(f"{label} response has no usable current data")
     return current
 
@@ -190,8 +264,10 @@ def numeric(current: dict[str, Any], key: str, required: bool = False) -> int | 
         if required:
             raise IngestionError(f"missing required field: {key}")
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise IngestionError(f"field {key} is not numeric: {value!r}")
+    if key in AIR_QUALITY_VARIABLES and value < 0:
+        raise IngestionError(f"negative air quality field: {key}")
     return value
 
 
@@ -310,7 +386,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--report-json", type=Path, default=DEFAULT_REPORT)
     parser.add_argument("--cities", help="Comma-separated city codes; default is all configured cities")
     parser.add_argument("--fixture-dir", type=Path, help="Read <city>_weather.json and <city>_air_quality.json instead of the network")
-    parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument("--timeout", type=float, default=12.0)
     parser.add_argument("--max-retries", type=int, default=2)
     parser.add_argument("--allow-partial", action="store_true")
     return parser.parse_args(argv)
@@ -318,26 +394,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def run(args: argparse.Namespace) -> int:
     selected = {value.strip() for value in args.cities.split(",") if value.strip()} if args.cities else None
-    cities = load_cities(args.config, selected)
+    all_cities = load_cities(args.config)
+    cities = select_cities(all_cities, selected)
+    configured = {city["code"] for city in all_cities}
+    previous: dict[str, dict[str, Any]] = {}
+    if args.latest_json.exists():
+        snapshot = json.loads(args.latest_json.read_text(encoding="utf-8-sig"))
+        previous = {row["city_code"]: row for row in snapshot["records"] if row["city_code"] in configured}
     now = datetime.now(timezone.utc)
     fetched_at = now.isoformat(timespec="seconds")
-    local_date = now.astimezone(ZoneInfo(LOCAL_TIMEZONE)).date().isoformat()
-    archive_dir = args.raw_dir / local_date
+    archive_dir = args.raw_dir / now.astimezone(BEIJING_TIME).strftime("%Y-%m-%d/%H%M%S-%f")
 
     records: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    for city in cities:
+    for city, pair in city_responses(cities, args):
         code = str(city["code"])
         raw_weather = archive_dir / f"{code}_weather.json"
         raw_air = archive_dir / f"{code}_air_quality.json"
         try:
-            if args.fixture_dir:
-                weather = json.loads((args.fixture_dir / f"{code}_weather.json").read_text(encoding="utf-8"))
-                air_quality = json.loads((args.fixture_dir / f"{code}_air_quality.json").read_text(encoding="utf-8"))
-            else:
-                weather_url, air_url = build_urls(city)
-                weather = fetch_json(weather_url, args.timeout, args.max_retries)
-                air_quality = fetch_json(air_url, args.timeout, args.max_retries)
+            if isinstance(pair, Exception):
+                raise pair
+            weather, air_quality = pair
 
             archive_raw(raw_weather, weather)
             archive_raw(raw_air, air_quality)
@@ -357,8 +434,13 @@ def run(args: argparse.Namespace) -> int:
             print(f"ERROR {city['city']}: {exc}", file=sys.stderr)
 
     total_rows = upsert_csv(args.output_csv, records) if records else count_csv_rows(args.output_csv)
+    # A partial refresh must not remove other cities or advance their timestamps.
+    previous.update({row["city_code"]: row for row in records})
     if records:
-        write_json_atomic(args.latest_json, latest_snapshot(records, fetched_at))
+        snapshot = latest_snapshot(list(previous.values()), fetched_at)
+        if errors:
+            snapshot["failed_cities"] = [item["city"] for item in errors]
+        write_json_atomic(args.latest_json, snapshot)
     report = {
         "schema_version": SCHEMA_VERSION,
         "started_at_utc": fetched_at,
@@ -367,6 +449,7 @@ def run(args: argparse.Namespace) -> int:
         "success_count": len(records),
         "failure_count": len(errors),
         "history_row_count": total_rows,
+        "last_success_by_city": {code: row["fetched_at_utc"] for code, row in previous.items()},
         "errors": errors,
     }
     write_json_atomic(args.report_json, report)
@@ -380,7 +463,8 @@ def run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        return run(args)
+        with live_lock(args.output_csv):
+            return run(args)
     except Exception as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 1

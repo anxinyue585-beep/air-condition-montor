@@ -50,7 +50,14 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(len(predictions.json()["items"]), 4)
         live = self.client.get("/api/live/latest")
         self.assertEqual(live.status_code, 200)
-        self.assertEqual(len(live.json()["records"]), 6)
+        root = Path(__file__).resolve().parents[1]
+        cities = json.loads((root / "config/open_meteo_cities.json").read_text(encoding="utf-8"))
+        codes = [row["city_code"] for row in live.json()["records"]]
+        self.assertTrue(codes)
+        self.assertEqual(len(codes), len(set(codes)))
+        self.assertLessEqual(set(codes), {city["code"] for city in cities})
+        with (root / "data/live/open_meteo_observations.csv").open(encoding="utf-8-sig", newline="") as history:
+            self.assertEqual(set(codes), {row["city_code"] for row in csv.DictReader(history)})
 
     def test_spatial_analysis_endpoint(self) -> None:
         response = self.client.get("/api/analysis/spatial")

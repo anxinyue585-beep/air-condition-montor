@@ -33,7 +33,7 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Fetch latest weather and air quality
-        run: python scripts/fetch_open_meteo_daily.py
+        run: python scripts/fetch_open_meteo_daily.py --allow-partial
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -51,7 +51,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: open-meteo-raw-${{ github.run_id }}
-          path: data/raw/open_meteo/
+          path: |
+            data/raw/open_meteo/
+            data/live/open_meteo_run_report.json
           if-no-files-found: warn
           retention-days: 30
 
@@ -75,3 +77,13 @@ jobs:
             git commit -m "data: update Open-Meteo daily snapshot"
             git push
           fi
+
+      - name: Flag incomplete updates after preserving successful cities
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("data/live/open_meteo_run_report.json").read_text(encoding="utf-8"))
+          if report["failure_count"]:
+              raise SystemExit("Some cities could not be refreshed. Check the run report.")
+          PY

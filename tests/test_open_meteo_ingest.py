@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +55,78 @@ AIR = {
 
 
 class OpenMeteoIngestTests(unittest.TestCase):
+    def test_default_cities_cover_the_full_platform(self) -> None:
+        cities = INGEST.load_cities(INGEST.DEFAULT_CONFIG)
+        self.assertEqual(len(cities), 60)
+        self.assertEqual(len({city["city"] for city in cities}), 60)
+        self.assertTrue({"beijing", "shanghai", "guangzhou", "shenzhen", "chengdu", "hangzhou"}
+                        <= {city["code"] for city in cities})
+
+    def test_batch_validates_both_location_lists_before_pairing(self) -> None:
+        cities = INGEST.load_cities(INGEST.DEFAULT_CONFIG)[:2]
+        second = {**cities[1], "location_id": 1}
+        weather = [WEATHER, {**WEATHER, **second}]
+        air = [AIR, {**AIR, **second}]
+        with patch.object(INGEST, "fetch_json", side_effect=[weather, air]) as fetch:
+            self.assertEqual(INGEST.fetch_batch(cities, 1, 0), list(zip(weather, air)))
+            self.assertEqual(fetch.call_count, 2)
+        for invalid in (air[:1], air[::-1], [AIR, {**AIR, "location_id": 1}]):
+            with patch.object(INGEST, "fetch_json", side_effect=[weather, invalid]):
+                with self.assertRaises(INGEST.IngestionError):
+                    INGEST.fetch_batch(cities, 1, 0)
+        with patch.object(INGEST, "fetch_json", side_effect=[WEATHER, AIR]):
+            self.assertEqual(INGEST.fetch_batch([CITY], 1, 0), [(WEATHER, AIR)])
+
+    def test_failure_in_one_batch_does_not_drop_later_cities(self) -> None:
+        cities = INGEST.load_cities(INGEST.DEFAULT_CONFIG)[:11]
+        with patch.object(INGEST, "fetch_batch", side_effect=[INGEST.IngestionError("timeout"), [(WEATHER, AIR)]]):
+            pairs = list(INGEST.city_responses(cities, INGEST.parse_args([])))
+        self.assertEqual(len(pairs), 11)
+        self.assertTrue(all(isinstance(response, INGEST.IngestionError) for _, response in pairs[:10]))
+        self.assertEqual(pairs[-1], (cities[-1], (WEATHER, AIR)))
+
+    @patch("builtins.print")
+    def test_partial_failure_keeps_last_success_and_survives_full_outage(self, _print) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = INGEST.parse_args([
+                "--fixture-dir", directory, "--cities", "beijing,shanghai",
+                "--output-csv", str(root / "history.csv"), "--latest-json", str(root / "latest.json"),
+                "--report-json", str(root / "report.json"), "--raw-dir", str(root / "raw"),
+            ])
+
+            def write_fixture(code, kind, data):
+                (root / f"{code}_{kind}.json").write_text(json.dumps(data), encoding="utf-8")
+
+            def records():
+                snapshot = json.loads(args.latest_json.read_text(encoding="utf-8"))
+                return {r["city_code"]: r for r in snapshot["records"]}
+
+            for code in ("beijing", "shanghai"):
+                write_fixture(code, "weather", WEATHER)
+                write_fixture(code, "air_quality", AIR)
+            self.assertEqual(INGEST.run(args), 0)
+            before = records()
+            write_fixture("shanghai", "air_quality", {"current": {**AIR["current"], "pm10": -1}})
+            write_fixture("beijing", "weather", {"current": {**WEATHER["current"], "time": "2026-07-11T13:00"}})
+            args.allow_partial = True
+            self.assertEqual(INGEST.run(args), 0)
+            self.assertEqual(records()["shanghai"], before["shanghai"])
+            self.assertNotEqual(records()["beijing"]["weather_observed_at"], before["beijing"]["weather_observed_at"])
+            self.assertEqual(INGEST.count_csv_rows(args.output_csv), 3)
+            report = json.loads(args.report_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["failure_count"], 1)
+            self.assertEqual(json.loads(args.latest_json.read_text(encoding="utf-8"))["failed_cities"], ["上海"])
+            self.assertEqual(report["last_success_by_city"]["shanghai"], before["shanghai"]["fetched_at_utc"])
+            args.cities = "beijing"
+            self.assertEqual(INGEST.run(args), 0)
+            self.assertEqual(records()["shanghai"], before["shanghai"])
+            self.assertEqual(INGEST.count_csv_rows(args.output_csv), 3)
+            before_failure = args.latest_json.read_bytes()
+            write_fixture("beijing", "weather", {})
+            self.assertEqual(INGEST.run(args), 1)
+            self.assertEqual(args.latest_json.read_bytes(), before_failure)
+
     def test_normalizes_weather_and_air_quality(self) -> None:
         row = INGEST.normalized_record(
             CITY,
